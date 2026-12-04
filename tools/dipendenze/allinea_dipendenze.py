@@ -30,6 +30,7 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import hashlib
 import json
 import pathlib
@@ -38,6 +39,7 @@ import subprocess
 import sys
 
 DIRECT = 'plenora-dependencies.toml'
+CHECKER = 'controlla_dipendenze.py'
 BASELINE = 'family-baseline.toml'
 DATABASE = 'plenora-database-tools'
 
@@ -144,7 +146,15 @@ def policy_path(name: str, repo: pathlib.Path) -> pathlib.Path:
     return repo / '.ci/plenora-dependencies' / (BASELINE if name == DATABASE else DIRECT)
 
 
-def merge(copies: dict[str, Policy], checksums: dict[tuple[str, str], str], report: list[str]) -> Policy:
+def load_checker(repo: pathlib.Path):
+    """Il controllore di famiglia della prima libreria: da' la regola delle chiavi."""
+    spec = importlib.util.spec_from_file_location('controlla_dipendenze', repo / '.ci/plenora-dependencies' / CHECKER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def merge(copies: dict[str, Policy], checksums: dict[tuple[str, str], str], report: list[str], checker=None) -> Policy:
     names = list(copies)
     canonical = Policy(copies[names[0]].render())
     for key in sorted({k for c in copies.values() for k in c.references}):
@@ -165,13 +175,24 @@ def merge(copies: dict[str, Policy], checksums: dict[tuple[str, str], str], repo
             if ident not in canonical.exceptions:
                 canonical.exceptions[ident] = block
                 report.append(f'blocco {ident} preso da {name}')
+    if checker is not None:
+        # Un blocco la cui chiave non e' l'impronta dei suoi campi e' superato (la
+        # regola delle chiavi e' cambiata): si scarta, il controllore lo rigenera.
+        for ident in list(canonical.exceptions):
+            block = canonical.exceptions[ident]
+            fact = {k: field(block, k) or '' for k in ('repo', 'file', 'rule', 'crate', 'version', 'source')}
+            if field(block, 'key') != checker.fingerprint(fact):
+                del canonical.exceptions[ident]
+                report.append(f'blocco {ident} scartato: chiave superata')
     return canonical
 
 
-def write_direct(repo: pathlib.Path, text: str, pin_script: pathlib.Path | None) -> str:
+def write_direct(repo: pathlib.Path, text: str, pin_script: pathlib.Path | None, checker: str) -> str:
     home = repo / '.ci/plenora-dependencies'
     toml = home / DIRECT
     toml.write_text(text, encoding='utf-8', newline='\n')
+    # Il controllore e' uno per la famiglia: la copia della prima libreria passata.
+    (home / CHECKER).write_text(checker, encoding='utf-8', newline='\n')
     digest = sha(toml)
     (home / 'plenora-dependencies.sha256').write_text(f'{digest}  {DIRECT}\n', encoding='ascii', newline='\n')
     snapshot = home / 'snapshot.sha256'
@@ -189,9 +210,10 @@ def write_direct(repo: pathlib.Path, text: str, pin_script: pathlib.Path | None)
     return digest
 
 
-def write_database(repo: pathlib.Path, text: str, python: str) -> str:
+def write_database(repo: pathlib.Path, text: str, python: str, checker: str) -> str:
     home = repo / '.ci/plenora-dependencies'
     (home / BASELINE).write_text(text, encoding='utf-8', newline='\n')
+    (home / CHECKER).write_text(checker, encoding='utf-8', newline='\n')
     baseline_sha = sha(home / BASELINE)
     script = repo / 'scripts/manifesto_dipendenze.py'
     source = script.read_text(encoding='utf-8')
@@ -253,7 +275,8 @@ def main() -> int:
     checksums: dict[tuple[str, str], str] = {}
     for repo in repos.values():
         checksums.update(lock_checksums(repo))
-    canonical = merge(copies, checksums, report)
+    first = next(iter(repos.values()))
+    canonical = merge(copies, checksums, report, load_checker(first))
     for name, repo in repos.items():
         versions = lock_versions(repo)
         lagging = []
@@ -270,13 +293,14 @@ def main() -> int:
     if not args.applica:
         print('(prova a secco: niente scritto; --applica per scrivere)')
         return 0
+    checker = committed(first, first / '.ci/plenora-dependencies' / CHECKER)
     for round_ in range(args.giri):
         text = canonical.render()
         for name, repo in repos.items():
             if name == DATABASE:
-                write_database(repo, text, args.python)
+                write_database(repo, text, args.python, checker)
             else:
-                write_direct(repo, text, repo / 'scripts/verifica_policy.py')
+                write_direct(repo, text, repo / 'scripts/verifica_policy.py', checker)
         pruned = 0
         verdicts = {}
         for name, repo in repos.items():
