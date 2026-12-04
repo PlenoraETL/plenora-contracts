@@ -14,8 +14,7 @@ strumento le riunisce in una sola politica e la riscrive ovunque:
    possiede;
 3. le altre sezioni dalla copia canonica (la prima libreria passata);
 4. per ogni libreria: copia, `.sha256`, `snapshot.sha256`, pin di
-   `scripts/verifica_policy.py`; per database `family-baseline.toml`,
-   `BASELINE_SHA`, manifesto rigenerato e pin nel notturno;
+   `scripts/verifica_policy.py` e pin inline nei workflow;
 5. `controlla_dipendenze.py` in ogni libreria, con il verdetto nel resoconto.
 
 Senza `--applica` non scrive nulla: stampa cosa cambierebbe. I lock non si
@@ -40,8 +39,6 @@ import sys
 
 DIRECT = 'plenora-dependencies.toml'
 CHECKER = 'controlla_dipendenze.py'
-BASELINE = 'family-baseline.toml'
-DATABASE = 'plenora-database-tools'
 
 
 def sha(path: pathlib.Path) -> str:
@@ -143,7 +140,7 @@ def committed(repo: pathlib.Path, path: pathlib.Path) -> str:
 
 
 def policy_path(name: str, repo: pathlib.Path) -> pathlib.Path:
-    return repo / '.ci/plenora-dependencies' / (BASELINE if name == DATABASE else DIRECT)
+    return repo / '.ci/plenora-dependencies' / DIRECT
 
 
 def load_checker(repo: pathlib.Path):
@@ -210,32 +207,6 @@ def write_direct(repo: pathlib.Path, text: str, pin_script: pathlib.Path | None,
     return digest
 
 
-def write_database(repo: pathlib.Path, text: str, python: str, checker: str) -> str:
-    home = repo / '.ci/plenora-dependencies'
-    (home / BASELINE).write_text(text, encoding='utf-8', newline='\n')
-    (home / CHECKER).write_text(checker, encoding='utf-8', newline='\n')
-    baseline_sha = sha(home / BASELINE)
-    script = repo / 'scripts/manifesto_dipendenze.py'
-    source = script.read_text(encoding='utf-8')
-    source, n = re.subn(r"BASELINE_SHA = '[0-9a-f]{64}'", f"BASELINE_SHA = '{baseline_sha}'", source)
-    if n != 1:
-        raise SystemExit('database: BASELINE_SHA non trovato')
-    script.write_text(source, encoding='utf-8', newline='\n')
-    # --write rigenera il manifesto e poi lo verifica: un verdetto rosso qui e'
-    # un'eccezione da potare o un lock da allineare, letti dal giro di controllo.
-    subprocess.run([python, str(script), '--write'], cwd=repo, check=False, capture_output=True)
-    manifest_sha = sha(home / DIRECT)
-    (home / 'plenora-dependencies.sha256').write_text(f'{manifest_sha}  {DIRECT}\n', encoding='ascii', newline='\n')
-    snapshot = home / 'snapshot.sha256'
-    rows = []
-    for row in snapshot.read_text(encoding='ascii').splitlines():
-        _, name = row.split('  ', 1)
-        rows.append(f'{sha(home / name)}  {name}')
-    snapshot.write_text('\n'.join(rows) + '\n', encoding='ascii', newline='\n')
-    pin_workflows(repo, manifest_sha)
-    return manifest_sha
-
-
 def pin_workflows(repo: pathlib.Path, digest: str) -> None:
     """Il pin inline dei workflow: `echo '<sha>  plenora-dependencies.toml' | sha256sum -c -`."""
     pattern = re.compile(r"echo '[0-9a-f]{64}  plenora-dependencies\.toml' \| sha256sum -c -")
@@ -297,10 +268,7 @@ def main() -> int:
     for round_ in range(args.giri):
         text = canonical.render()
         for name, repo in repos.items():
-            if name == DATABASE:
-                write_database(repo, text, args.python, checker)
-            else:
-                write_direct(repo, text, repo / 'scripts/verifica_policy.py', checker)
+            write_direct(repo, text, repo / 'scripts/verifica_policy.py', checker)
         pruned = 0
         verdicts = {}
         for name, repo in repos.items():
